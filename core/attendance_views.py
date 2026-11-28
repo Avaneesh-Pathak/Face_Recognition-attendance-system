@@ -9,6 +9,7 @@ from django.db.models import Q
 from django.http import JsonResponse, HttpResponseForbidden
 from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from django.views.decorators.http import require_GET, require_POST
 from core.models import Attendance, Employee, Payroll, AuditEvent
 from core.security.attendance_permissions import can_correct_attendance
@@ -162,6 +163,36 @@ def delete_attendance(request, att_id):
     return correction(request, att_id, deleting=True)
 
 
+def _local_audit_datetime(value):
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = parse_datetime(value.strip())
+        except (TypeError, ValueError):
+            parsed = None
+    else:
+        parsed = None
+    if parsed is None:
+        return None
+    if timezone.is_naive(parsed):
+        parsed = timezone.make_aware(parsed, timezone.get_current_timezone())
+    else:
+        parsed = timezone.localtime(parsed)
+    return parsed
+
+
+def _audit_datetime_text(value):
+    local_value = _local_audit_datetime(value)
+    if local_value is None:
+        return value
+    return f"{local_value.strftime('%d %b %Y')} · {_audit_clock_text(local_value)}"
+
+
+def _audit_clock_text(value):
+    return value.strftime('%I:%M %p').lstrip('0').lower()
+
+
 @login_required
 @require_GET
 def audit_log(request):
@@ -197,8 +228,8 @@ def audit_log(request):
     field_labels = {
         'employee_id': 'Employee code', 'employee_name': 'Employee name',
         'employee_code': 'Employee code',
-        'organisation_id': 'Organisation ID',
-        'attendance_type': 'Attendance event', 'timestamp': 'Attendance time',
+        'organisation_id': 'Organisation',
+        'attendance_type': 'Attendance event', 'timestamp': 'Attendance date and time',
         'actor_id': 'Actor ID', 'actor_name': 'Actor name', 'request_id': 'Request ID',
     }
     page_events = list(page_obj.object_list)
@@ -275,6 +306,37 @@ def audit_log(request):
             else (snapshot_values.get('employee_code') or
                   (snapshot_values.get('employee_id', '') if event.entity == 'Employee' else ''))
         )
+        event.action_label = action_labels.get(event.action, event.action.replace('_', ' ').title())
+        event.entity_label = event.entity.replace('_', ' ').title()
+        local_created_at = _local_audit_datetime(event.created_at)
+        if local_created_at:
+            event.audit_local_date = local_created_at.strftime('%d %b %Y')
+            event.audit_local_time = _audit_clock_text(local_created_at)
+        else:
+            event.audit_local_date = str(event.created_at)
+            event.audit_local_time = ''
+        event.audit_datetime_iso = event.created_at.isoformat()
+
+        if event.entity == 'Attendance':
+            attendance_type = snapshot_values.get('attendance_type', '')
+            event_name = {
+                'check_in': 'Check-in', 'check_out': 'Check-out',
+            }.get(attendance_type, 'Attendance')
+            attendance_verb = {
+                'create': 'recorded', 'update': 'updated', 'delete': 'removed',
+            }.get(event.action, event.action.replace('_', ' '))
+            event.summary_text = f'{event_name} {attendance_verb}'
+        elif event.entity == 'Authentication':
+            event.summary_text = {
+                'login': 'User signed in', 'logout': 'User signed out',
+                'lock': 'Account locked', 'unlock': 'Account unlocked',
+                'unlock_failed': 'Unlock attempt failed',
+            }.get(event.action, f'Authentication {event.action_label.lower()}')
+        else:
+            verb = {
+                'create': 'created', 'update': 'updated', 'delete': 'deleted',
+            }.get(event.action, event.action.replace('_', ' '))
+            event.summary_text = f'{event.entity_label} {verb}'
 
         if event.action == 'create':
             changed_fields = after.keys()
@@ -285,14 +347,48 @@ def audit_log(request):
                               if before.get(key) != after.get(key)}
         else:
             changed_fields = set()
-        event.action_label = action_labels.get(event.action, event.action.replace('_', ' ').title())
-        event.change_rows = [
-            {'label': ('Employee code' if field == 'employee_id' and event.entity == 'Employee'
-                       else 'Employee record reference' if field == 'employee_id'
-                       else field_labels.get(field, field.replace('_', ' ').capitalize())),
-             'before': before.get(field), 'after': after.get(field)}
-            for field in sorted(changed_fields)
-        ]
+        event.change_rows = []
+        for field in sorted(changed_fields):
+            label = ('Employee code' if field == 'employee_id' and event.entity == 'Employee'
+                     else 'Employee' if field == 'employee_id'
+                     else field_labels.get(field, field.replace('_', ' ').capitalize()))
+            before_value = before.get(field)
+            after_value = after.get(field)
+            if field == 'timestamp':
+                before_value = _audit_datetime_text(before_value)
+                after_value = _audit_datetime_text(after_value)
+            elif field == 'attendance_type':
+                before_value = before_value.replace('_', ' ').title() if before_value else before_value
+                after_value = after_value.replace('_', ' ').title() if after_value else after_value
+            elif field == 'organisation_id':
+                if str(before_value) == str(event.organisation_id):
+                    before_value = event.organisation.name
+                if str(after_value) == str(event.organisation_id):
+                    after_value = event.organisation.name
+            elif field == 'employee_id' and event.entity != 'Employee':
+                def employee_label(value):
+                    try:
+                        profile = profiles_by_pk.get(int(value)) if value is not None else None
+                    except (TypeError, ValueError):
+                        profile = None
+                    if profile and profile.organisation_id == event.organisation_id:
+                        full_name = profile.user.get_full_name() or profile.user.get_username()
+                        return f'{full_name} ({profile.employee_id})'
+                    if str(value) == str(snapshot_values.get('employee_id')):
+                        saved_name = snapshot_values.get('employee_name')
+                        saved_code = snapshot_values.get('employee_code')
+                        if saved_name and saved_code:
+                            return f'{saved_name} ({saved_code})'
+                        if saved_name:
+                            return saved_name
+                    return f'Employee record #{value}' if value is not None else None
+                before_value = employee_label(before_value)
+                after_value = employee_label(after_value)
+            event.change_rows.append({
+                'label': label,
+                'before': before_value,
+                'after': after_value,
+            })
     return render(request, 'audit_log.html', {
         'page_obj': page_obj,
         'action_choices': action_choices,
