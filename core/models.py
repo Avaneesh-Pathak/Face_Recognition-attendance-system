@@ -434,6 +434,11 @@ def is_working_day(day: date, rule: dict):
 
     wd = day.weekday()
 
+    # Sunday is an explicit per-shift setting and overrides the broad
+    # working-day pattern (for example, a Mon–Fri pattern with Sunday duty).
+    if wd == 6:
+        return bool(rule.get("sunday_is_working", False))
+
     if rule["working_days"] == "5_day":
         return wd < 5
 
@@ -442,9 +447,6 @@ def is_working_day(day: date, rule: dict):
 
     if wd == 5:
         return rule["saturday_is_working"]
-
-    if wd == 6:
-        return rule["sunday_is_working"]
 
     return True
 

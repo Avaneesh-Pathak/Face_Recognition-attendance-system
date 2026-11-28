@@ -131,7 +131,10 @@ def correction(request, att_id=None, deleting=False):
                 record.timestamp = stamp
                 record.attendance_type = request.POST['attendance_type']
                 record.location = request.POST.get('location', '')
-                record.notes = reason
+                # Keep the audit reason distinct when a caller also supplies
+                # an attendance note. Older calendar clients send only reason;
+                # preserve their historical behavior in that case.
+                record.notes = request.POST.get('notes', reason).strip()
                 record.full_clean()
                 record.save()
             # Paid payrolls are immutable snapshots. Corrections can still be
